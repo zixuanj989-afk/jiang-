@@ -12,9 +12,75 @@
 #roomMarkers{z-index:3;pointer-events:none}.room-marker{pointer-events:auto}
 #hint{font-size:14px;gap:20px}#hint kbd{font-size:14px}.time small{font-size:14px}
 #atmosphere{z-index:1}#dayTint{z-index:2}.vignette{z-index:2}#hud,#hint,#action,#cameraHint,#toast{z-index:5}#bedView{z-index:8}
-#roomArt{object-fit:contain}#room{aspect-ratio:1672/941;width:min(100vw,177.68vh)}
+#roomArt{object-fit:contain}
+/* Keep the room and its occlusion canvas under the same lighting layers. */
+#room{isolation:isolate;aspect-ratio:1672/941;width:min(100vw,177.68vh)}
+#room:is(.dorm-layout,.classroom-layout,.artroom-layout,.laundry-layout) #roomArt{object-fit:fill}
+#room:is(.dorm-layout,.artroom-layout,.laundry-layout) #roomPlayer{width:6.4%}
+#room.classroom-layout #roomPlayer{width:5.4%}
+@media(min-width:760px) and (min-aspect-ratio:4/3){
+ #room:is(.dorm-layout,.classroom-layout,.artroom-layout,.laundry-layout){width:100%;height:100%;aspect-ratio:auto}
+}
 #roomForeground{position:absolute;inset:0;width:100%;height:100%;z-index:3;pointer-events:none}
 #roomMarkers{z-index:4}
 #sceneLoading{position:absolute;inset:0;display:grid;place-items:center;z-index:8;background:#203343e8;color:#e1e8e0;font-size:16px}
 #minimap .map-player circle:first-child{r:19;fill:#fff2a8}#minimap .map-player circle:last-child{r:30;stroke-width:5}
 @media(min-width:760px){#touchControls,#mobileGuide{display:none!important}}
+#bigMap{cursor:crosshair}
+#bigMap .map-destination{cursor:pointer}
+#bigMap.panning,#bigMap.panning .map-destination{cursor:grabbing;user-select:none}
+.map-visited{fill:#f7ebbc;stroke:#263e4e;stroke-width:1.5;pointer-events:none}
+.map-zoom-anchor{fill:none;stroke:#21435a;stroke-width:1.5;vector-effect:non-scaling-stroke;pointer-events:none}
+
+#minimap .mini-landmark circle{fill:#a7cbd2;stroke:#21435a;stroke-width:5}
+#minimap .mini-landmark text{fill:#21435a;stroke:#edf9fb;stroke-width:.6px;paint-order:stroke;vector-effect:non-scaling-stroke;font-size:54px}
+@media(max-width:700px){#minimap .mini-landmark text{font-size:76px}}
+
+#indoor:has(.stadium-layout){display:block;overflow:hidden;background:#101923}
+#room.stadium-layout{position:absolute;inset:0 auto auto 0;width:clamp(1800px,172vw,2650px);aspect-ratio:5/3;will-change:transform}
+#room.stadium-layout:has(#sceneLoading:not([hidden])){width:100%;height:100%;transform:none!important}
+#room.stadium-layout #roomPlayer{width:clamp(32px,2%,44px)}
+#room.stadium-layout .room-marker{width:20px;height:20px}
+#stadiumDestination,#danxinDestination,#hallDestination{position:absolute;z-index:1;width:20px;height:12px;border:1px solid #f7e7af;border-radius:50%;translate:-50% -50%;pointer-events:none}
+#stadiumOverview,#stadiumClock,#laundryOverview,#danxinViews{position:absolute;z-index:10;background:#233c4df2;border:1px solid #aebdb580;padding:7px 12px;font-size:13px}
+#stadiumOverview,#laundryOverview,#danxinViews{top:28px;left:50%;translate:-50% 0}
+#stadiumClock{top:68px;left:50%;translate:-50% 0;color:#f8edbd;font-variant-numeric:tabular-nums;pointer-events:none}
+#game:has(#indoor:not([hidden]) :is(.stadium-layout,.danxin-layout)) .campus-camera-hint{display:none}
+#indoor:has(.danxin-layout){background:#131d27}
+#room.danxin-layout{aspect-ratio:16/9;width:min(100vw,177.77dvh)}
+#room.danxin-layout #roomPlayer{width:8.3%}
+#room.danxin-layout .room-marker{width:clamp(15px,2vw,24px);height:clamp(15px,2vw,24px)}
+@media(min-width:760px){
+ #game:has(#indoor:not([hidden]) .danxin-layout) #action{left:24px;transform:none}
+}
+@media(max-width:759px){
+ #stadiumOverview,#laundryOverview,#danxinViews{top:72px;left:15px;translate:none}
+ #stadiumClock{top:106px;left:15px;translate:none}
+}
+
+#game:has(#indoor:not([hidden]) .laundry-layout) :is(.campus-camera-hint,.campus-path-hint){display:none}
+
+#indoor:has(.hall-layout){display:block;overflow:hidden;background:#101923}
+#room.hall-layout{position:absolute;inset:0 auto auto 0;width:max(clamp(1450px,137vw,2400px),178dvh);aspect-ratio:16/9;will-change:transform}
+#room.hall-layout:has(#sceneLoading:not([hidden])){width:100%;height:100%;transform:none!important}
+#room.hall-layout #roomArt{object-fit:fill}
+#room.hall-layout #roomPlayer{width:clamp(38px,2.55%,60px)}
+#room.hall-layout .room-marker{width:20px;height:20px}
+#hallOverview{position:absolute;z-index:10;top:28px;left:50%;translate:-50% 0;background:#233c4df2;border:1px solid #aebdb580;padding:7px 12px;font-size:13px}
+#game:has(#indoor:not([hidden]) .hall-layout) .campus-camera-hint{display:none}
+#dialog:has(#detailArt:not([hidden])[src*="ball-hall-"]){width:800px;max-height:90dvh;overflow:auto}
+#detailArt[src*="ball-hall-"]{max-height:43dvh}
+#hallPractice{width:min(510px,calc(100vw - 32px))}
+#hallPractice h2{margin:6px 0;font-size:22px;letter-spacing:1px}
+#hallPractice p{line-height:1.6}
+.hall-timing{position:relative;margin:27px 4px 18px;height:20px;background:#152733;border:1px solid #94aab2}
+.hall-target{position:absolute;inset:0 auto 0 56%;width:19%;background:#a6c5be}
+.hall-needle{position:absolute;left:0;top:-6px;bottom:-6px;width:3px;background:#f8e5a6;translate:-50% 0}
+.hall-practice-actions{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+.hall-practice-actions button{background:#d8dfd110;border:1px solid #aabbb066;padding:10px 16px;font-size:14px}
+.hall-practice-actions button:is(:hover,:focus-visible){background:#718c8255}
+@media(max-width:759px){#hallOverview{top:72px;left:15px;translate:none}}
+
+.hall-path-hint{display:none}
+#game:has(#indoor:not([hidden]) .hall-layout) .hall-path-hint{display:inline}
+#game:has(#indoor:not([hidden]) .hall-layout) .campus-path-hint{display:none}

@@ -4,7 +4,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node scripts/test.mjs && node scripts/test-v3.mjs"
+    "test": "node scripts/test.mjs && node scripts/test-v3.mjs && node scripts/test-architecture.mjs && node scripts/test-map-baseline.mjs && node scripts/test-user-confirmations.mjs && node scripts/test-performance.mjs && node scripts/test-laundry.mjs",
+    "build:map": "node scripts/build-baseline.mjs && node scripts/build-performance.mjs",
+    "build:performance": "node scripts/build-performance.mjs"
   },
   "devDependencies": {
     "jsdom": "^30.0.1",
