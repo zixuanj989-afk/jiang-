@@ -1,0 +1,31 @@
+name: Verify campus game snapshot
+on:
+  push:
+    branches: [campus-transfer-d1ecbe2]
+    paths: ['.github/workflows/verify-campus-d1ecbe2.yml']
+permissions:
+  contents: write
+jobs:
+  verify:
+    if: github.repository == 'zixuanj989-afk/jiang-' && github.actor == 'zixuanj989-afk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify the snapshot and prepare the review branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=fa265a42d5062fc48c2e60ab9c4632ecc43c5f9e
+          snapshot=d1ecbe266e895ae49463d372dd32daae08fb422b
+          test "$(git rev-parse origin/main)" = "$base"
+          echo '8d4c9dcc4b07fb09b3b6db33302940d4880fe4c95211dcd48c563898ce860195  campus-d1ecbe2.bundle' | sha256sum --check
+          git bundle verify campus-d1ecbe2.bundle
+          git bundle unbundle campus-d1ecbe2.bundle
+          test "$(git show -s --format=%P "$snapshot")" = "$base"
+          test "$(git rev-parse "$snapshot^{tree}")" = 978922673b4fd18d00bccf108663e35183c77380
+          test "$(git rev-parse "$snapshot:dist")" = dcc3ef6f940c86eacdacaeacee69758e602f0c34
+          git diff --exit-code "$base" "$snapshot" -- .github .openai .gitignore
+          git push origin "$snapshot:refs/heads/campus-sync-20261214"
