@@ -1,7 +1,7 @@
-import {blocked} from './world-data.js';
+import {gridBits} from './navigation-grid.js';
 const step=3,cols=361,rows=493;
 let grid;
-export function prepareNavigation(){if(grid)return;grid=new Uint8Array(cols*rows);for(let y=0;y<rows;y++)for(let x=0;x<cols;x++)grid[y*cols+x]=!blocked(x*step,y*step)}
+export function prepareNavigation(){if(grid)return;grid=new Uint8Array(cols*rows);const bytes=atob(gridBits);for(let i=0;i<grid.length;i++)grid[i]=(bytes.charCodeAt(i>>3)>>(i&7))&1}
 export function findPath(from,to){
  prepareNavigation();const sx=Math.round(from.x/step),sy=Math.round(from.y/step),tx=Math.round(to.x/step),ty=Math.round(to.y/step);
  if(tx<0||ty<0||tx>=cols||ty>=rows||!grid[ty*cols+tx])return [];

@@ -1,75 +1,275 @@
-import {buildings,lakes,roads,campusBoundary,placeSpots,phases,entryPhase,kindFor,blocked} from './world-data.js';
+import {buildings,placeSpots,phases,kindFor,blocked,entranceFor,exitFor} from './world-data.js';
 import {loadArt,drawWorld,direction,directions} from './renderer.js';
 import {recordFrame} from './diagnostics.js';
 import {drawRoomForeground} from './room-layers.js';
 import {findPath,prepareNavigation} from './navigation.js';
+import {createGameState,resetDay} from './game/core/state.js';
+import {GameEvents,createRuleEngine} from './game/core/events.js';
+import {createRoomInteractions} from './game/content/room-interactions.js';
+import {LANDMARK_SOURCE_IDS,OPEN_AREA_INTERACTIONS,PHASE_TONES,STORY_RULES,TEXT_SOURCES,sceneAsset} from './game/data/game-data.js';
+import {createAudioSystem} from './game/systems/audio.js';
+import {indoorBlocked as roomBlocked,moveAlong} from './game/systems/collision.js';
+import {dormDistance,dormPoints,dormReach,dormWalkSpeed,dormTouchStep,dormViewSize} from './game/data/dorm-layout.js';
+import {classroomDistance,classroomPoints,classroomReach} from './game/data/classroom-layout.js';
+import {artroomDistance,artroomPoints,artroomReach,artroomTitle} from './game/data/artroom-layout.js';
+import {stadiumDistance,stadiumPortals,stadiumProject,stadiumReach} from './game/data/stadium-layout.js';
+import {createStadiumPlay} from './game/content/stadium-play.js';
+import {laundryDistance,laundryPortals,laundryReach,nearbyLaundryPortal} from './game/data/laundry-layout.js';
+import {createLaundryPlay} from './game/content/laundry-play.js';
+import {danxinCampus,danxinDistance,danxinEntry,danxinProject,danxinReach} from './game/data/danxin-layout.js';
+import {createDanxinPlay} from './game/content/danxin-play.js';
+import {hallDistance,hallReach} from './game/data/ball-hall-layout.js';
+import {createHallPlay} from './game/content/ball-hall-play.js';
+import {createInputSystem} from './game/systems/input.js';
+import {createResourceSystem} from './game/systems/resources.js';
+import {createSaveSystem} from './game/systems/save.js';
+import {createStorySystem} from './game/systems/story.js';
+import {createTimeSystem} from './game/systems/time.js';
+import {createGameUI} from './game/ui/game-ui.js';
+import {createMapUI} from './game/world/map-ui.js';
 const $=s=>document.getElementById(s),el=(t,c)=>{let e=document.createElement(t);if(c)e.className=c;return e};
 const dorm=buildings.find(b=>b[0]==='dorm');
 const mobileMode=matchMedia('(pointer:coarse)').matches||navigator.maxTouchPoints>0||innerWidth<760;
-const sceneAsset=n=>`assets/${['dorm','canteen','class','library','court','pond'].includes(n)?n+'-v3.svg':n+'-mobile.webp'}`;
 if(mobileMode)document.querySelectorAll('#startScreen>img,#bedView>img').forEach(i=>i.src=sceneAsset('morning'));
-const s={started:false,phase:0,room:null,building:dorm,p:{x:317,y:376,dir:'front'},rp:{x:50,y:70},cam:{x:317,y:376,follow:true},zoom:1,visits:{canteen:0,class:0},visited:new Set(),washed:false,checked:false,sleeping:false,muted:false};
-const keys=new Set(),source='《最坏的时光》 · 原文摘意',added='校园日常 · 场景补写';
+const s=createGameState(dorm),source=TEXT_SOURCES.original,added=TEXT_SOURCES.added;
+const events=new GameEvents();
+const saves=createSaveSystem({storage:localStorage});
+const story=createStorySystem({state:s,events});
+let input;
+const audio=createAudioSystem({window,isMuted:()=>s.muted});
+const ui=createGameUI({document,state:s,phases,directions,clearInput:()=>input?.clear()});
+const {toast,open,say}=ui;
+const stadium=createStadiumPlay({
+ state:s,toast,say,source:added,clock:$('stadiumClock'),room:$('room'),
+ destination:$('stadiumDestination'),direction,
+});
+const laundryRoom=createLaundryPlay({say,source:added,toast,refreshMarkers:roomMarkers});
+const danxin=createDanxinPlay({state:s,toast,say,source:added,room:$('room'),destination:$('danxinDestination'),direction});
+const hall=createHallPlay({
+ state:s,room:$('room'),destination:$('hallDestination'),toast,say,open,source:added,direction,
+ tone:(...args)=>audio.tone(...args),practice:$('hallPractice'),
+});
+const time=createTimeSystem({state:s,phases,ui,audio});
+const phase=time.setPhase;
+createRuleEngine({state:s,events,actions:{phase:step=>phase(step.value)},rules:STORY_RULES});
+input=createInputSystem({window,document,state:s,isModal:modal,onInteract:interact,onMap:openMap,onFollow:follow,onGetUp:()=>$('getUp').click(),onVisibility:hidden=>audio.handleVisibility(hidden,s.started,s.muted)});
+const keys=input.keys;
 let sceneReady=true;
 $('roomArt').addEventListener('load',()=>{sceneReady=true;$('sceneLoading').hidden=true});
 $('roomArt').addEventListener('error',()=>{sceneReady=true;$('sceneLoading').hidden=true;toast('场景载入失败，已返回校园，请再进入一次。');if(s.room)exitRoom()});
 let route=[],walkDistance=0,walkFrame=0;
 let near=null,drag=null,tapTarget=null,last=performance.now(),tick=0,toastTimer,stepTime=0,roomSpots=[];
-let ac,master,lastLight=-1;
+let lastLight=-1;
 function syncWorldLight(){const root=$('worldArt').querySelector('svg');if(!root){lastLight=s.phase;return}root.classList.toggle('night',s.phase===5);root.classList.toggle('dusk',s.phase===4);lastLight=s.phase}
-const tones=['#6885a52e','#bfd4b500','#dfd4a50a','#d4caa219','#d29b6255','#263e78a3'];
-function audioStart(){if(!ac){ac=new (window.AudioContext||window.webkitAudioContext)();master=ac.createGain();master.gain.value=.18;master.connect(ac.destination);let b=ac.createBuffer(1,ac.sampleRate*4,ac.sampleRate),a=b.getChannelData(0),v=0;for(let i=0;i<a.length;i++){v=.985*v+.015*(Math.random()*2-1);a[i]=v}let n=ac.createBufferSource();n.buffer=b;n.loop=true;let g=ac.createGain();g.gain.value=.5;n.connect(g).connect(master);n.start()}ac.resume().catch(()=>{})}
-function tone(f,d=.12,gain=.07){if(!ac||s.muted)return;let o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;o.frequency.value=f;g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(gain,t+.015);g.gain.exponentialRampToValueAtTime(.0001,t+d);o.connect(g).connect(master);o.start();o.stop(t+d+.02)}
-function toast(t){clearTimeout(toastTimer);$('toast').textContent=t;$('toast').classList.add('visible');toastTimer=setTimeout(()=>$('toast').classList.remove('visible'),4200)}
-function open(d){keys.clear();d.showModal()}
-function say(title,text,choices=[['再看看',()=>{}]],ref=source,detail=null){$('dialogTitle').textContent=title;$('dialogText').textContent=text;$('dialogSource').textContent=ref;$('dialogTag').textContent=s.room?`${s.building[1]} · ${phases[s.phase]}`:'路过这里';$('choices').replaceChildren();$('detailArt').hidden=!detail;if(detail)$('detailArt').src=detail;for(const [label,fn]of choices){let b=el('button');b.textContent=label;b.onclick=()=>{$('dialog').close();fn()};$('choices').append(b)}if(!$('dialog').open)open($('dialog'))}
 document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
 document.querySelectorAll('dialog').forEach(d=>d.addEventListener('close',()=>{keys.clear();$('game').focus({preventScroll:true})}));
-function phase(p){if(p===null||p<=s.phase)return;s.phase=p;if(p===5){s.washed=false;s.checked=false}$('phase').textContent=phases[p];$('phaseIcon').textContent=p===5?'☾':p>=3?'◐':'☀';$('dayTint').style.background=tones[p];toast(['','上午上课了。','饭堂的喧闹里，已经是中午了。','午后的第一节课。','走出饭堂，天色慢慢暖下来。','灯亮了，又到了晚修。'][p]);[523,659,784].forEach((f,i)=>setTimeout(()=>tone(f,.65,.06),i*230))}
-function actor(e,dir,moving){e.classList.remove('walking','left');e.classList.add('sprite-actor');const row=Math.max(0,directions.indexOf(dir));e.style.backgroundPosition=`${walkFrame*100/7}% ${row*100/7}%`;}
+const tone=(...args)=>audio.tone(...args);
+const actor=(element,dir)=>ui.renderActor(element,dir,walkFrame);
 
-for(const b of buildings.filter(kindFor)){let e=el('button','marker');e.style.left=b[2]+b[4]/2+'px';e.style.top=b[3]+b[5]+4+'px';e.title=b[1]+'入口';e.setAttribute('aria-label',e.title);e.onclick=ev=>{ev.stopPropagation();if(Math.hypot(s.p.x-b[2]-b[4]/2,s.p.y-b[3]-b[5]-4)<14)enter(b);else toast('走近门口，再按 E 进入。')};$('worldMarkers').append(e)}
-for(const p of placeSpots){let e=el('button','marker');e.style.left=p[2]+'px';e.style.top=p[3]+'px';e.title=p[1];e.setAttribute('aria-label',p[1]);e.onclick=ev=>{ev.stopPropagation();spot(p)};$('worldMarkers').append(e)}
-function spot(p){if(['court','pond'].includes(p[0])){enterPlace(p);return}say(p[1],p[4],[['继续走走',()=>{}]],['bridge','wash','platform','square','snack'].includes(p[0])?source:added)}
-function mapMarkup(labels){let t=`<rect width="1080" height="1476" fill="#2a4652"/><polygon points="${campusBoundary.map(p=>p.join(',')).join(' ')}" fill="#759087" stroke="#aebdaf" stroke-width="3"/>`;for(const r of roads)t+=`<polyline points="${r.map(p=>p.join(',')).join(' ')}" fill="none" stroke="#b2c2b4" stroke-width="10"/>`;for(const l of lakes)t+=`<polygon points="${l.points.map(p=>p.join(',')).join(' ')}" fill="#456b81"/>`;for(const b of buildings){t+=`<rect x="${b[2]}" y="${b[3]}" width="${b[4]}" height="${b[5]}" fill="${s.visited.has(b[0])?'#d5d1a1':'#c7cebf'}" stroke="#425f6c" stroke-width="2"/>`;if(labels)t+=`<text x="${b[2]+b[4]/2}" y="${b[3]+b[5]+26}" text-anchor="middle" fill="#f4efe0" font-size="27" stroke="#233e4a" stroke-width="5" paint-order="stroke">${b[1]}</text>`}return t+`<rect x="775" y="1023" width="145" height="278" rx="70" fill="#8a7c7c" stroke="#c3cbbb" stroke-width="4"/><rect x="809" y="1075" width="76" height="170" fill="#7e9a82"/><g class="map-player"><path d="M0 -42L-15 -14H15Z" fill="#fff4c7" stroke="#263e4e" stroke-width="3"/><circle r="14" fill="#f7ebbc" stroke="#263e4e" stroke-width="4"/><circle r="22" fill="none" stroke="#fff4cd" stroke-width="3"/></g>`}
-function mapUpdate(){for(const id of ['minimap','bigMap']){$(id).innerHTML=mapMarkup(id==='bigMap');$(id).querySelector('.map-player').setAttribute('transform',`translate(${s.p.x} ${s.p.y}) rotate(${180+directions.indexOf(s.p.dir)*45})`)}}
+for(const b of buildings.filter(kindFor)){let e=el('button','marker');e.style.left=entranceFor(b).x+'px';e.style.top=entranceFor(b).y+'px';e.title=b[1]+'入口';e.setAttribute('aria-label',e.title);e.onclick=ev=>{ev.stopPropagation();if(Math.hypot(s.p.x-entranceFor(b).x,s.p.y-entranceFor(b).y)<14)requestBuildingEntry(b);else toast('走近门口，再按 E 进入。')};$('worldMarkers').append(e)}
+const outdoorLandmarks=placeSpots.filter(p=>!['football','wash','washRight'].includes(p[0]));
+for(const p of outdoorLandmarks){let e=el('button','marker');e.style.left=p[2]+'px';e.style.top=p[3]+'px';e.title=p[1];e.setAttribute('aria-label',p[1]);e.onclick=ev=>{ev.stopPropagation();spot(p)};$('worldMarkers').append(e)}
+function spot(p){
+ if(['court','pond','danxin'].includes(p[0])){enterPlace(p);return}
+ say(p[1],p[4],[['继续走走',()=>{}]],LANDMARK_SOURCE_IDS.has(p[0])?source:added);
+}
+let mapArrival=null;
+const mapUI=createMapUI({document,state:s,directions,onTravel:travelFromMap});
+const mapUpdate=mapUI.update;
 mapUpdate();
-for(const b of buildings.filter(b=>kindFor(b)||['library','ball','gym','tian'].includes(b[0]))){let bt=el('button');bt.textContent=b[1];bt.onclick=()=>{$('mapDialog').close();if(s.room){toast('先走出房间，再环顾校园。');return}s.cam.follow=false;s.cam.x=b[2]+b[4]/2;s.cam.y=b[3]+b[5]/2};$('mapPlaces').append(bt)}
-function openMap(){if(!s.started||s.sleeping)return;mapUpdate();open($('mapDialog'))}
+function openMap(){
+ if(!s.started||s.sleeping||modal())return;
+ mapUI.showStatus();
+ mapUpdate();
+ open($('mapDialog'));
+}
 $('miniButton').onclick=openMap;
-$('bigMap').onclick=e=>{if(s.room){toast('先走出房间，再环顾校园。');return}let svg=$('bigMap'),pt=svg.createSVGPoint();pt.x=e.clientX;pt.y=e.clientY;let p=pt.matrixTransform(svg.getScreenCTM().inverse());s.cam.follow=false;s.cam.x=p.x;s.cam.y=p.y;$('mapDialog').close()};
+function travelFromMap({id,name,building,scene,position}){
+ const dialog=$('mapDialog');
+ if(!dialog.open||s.sleeping||s.inBed||!sceneReady)return;
+ const roomBuilding=building&&kindFor(building)?building:scene?placeBuilding(scene):null;
+ const arrival=roomBuilding?exitFor(roomBuilding):position;
+ if(!arrival)return name+'暂未开放传送。';
+ if(blocked(arrival.x,arrival.y))return name+'暂时没有可通行的落点。';
+ dialog.close();
+ if(s.room&&s.building[0]===id){toast('你已在'+name+'。');return}
+ if(s.room)exitRoom();
+ keys.clear();
+ route=[];
+ tapTarget=drag=near=null;
+ $('walkTarget').hidden=true;
+ Object.assign(s.p,arrival,{dir:'front'});
+ Object.assign(s.cam,arrival,{follow:true});
+ mapArrival=roomBuilding?null:{...arrival,name};
+ if(id==='wash'){
+  enterLaundry(nearbyLaundryPortal(arrival)??laundryPortals[0]);
+ }else if(roomBuilding){
+  enter(roomBuilding);
+ }else{
+  $('location').textContent=name;
+  mapUpdate();
+  toast('已前往'+name+'。');
+ }
+}
 function follow(){s.cam.follow=true;keys.clear()}
 $('followButton').onclick=follow;$('returnCamera').onclick=follow;
-$('soundButton').onclick=()=>{audioStart();s.muted=!s.muted;master.gain.setTargetAtTime(s.muted?0:.18,ac.currentTime,.15);$('soundButton').textContent=s.muted?'♪':'♫';$('soundButton').setAttribute('aria-pressed',String(!s.muted));$('soundButton').setAttribute('aria-label',s.muted?'开启环境音':'关闭环境音')};
+$('soundButton').onclick=()=>{audio.start();s.muted=!s.muted;audio.setMuted(s.muted);$('soundButton').textContent=s.muted?'♪':'♫';$('soundButton').setAttribute('aria-pressed',String(!s.muted));$('soundButton').setAttribute('aria-label',s.muted?'开启环境音':'关闭环境音')};
 $('helpButton').onclick=()=>open($('helpDialog'));
-function dormTalk(){say('查寝后的宿舍','聊今天上课的老师，聊明天吃什么，祈求舍友顺便带饭。游戏的新皮肤、球员的转会费，还有那些让人心跳加速的小事。',[['听着听着，笑了',()=>{}],...(s.phase===5&&s.checked?[['躺下睡觉',sleep]]:[])])}
-function bed(){if(s.phase!==5){say('枕头下面','昨夜打着灯读的小说还压在这里。床上不能留多余的东西，出门前再检查一下。',[['收好小说',()=>tone(220)],['把被子叠好',()=>toast('把被角又调整了一次。')]]);return}if(!s.washed){say('先洗漱吧','把书包放下，去洗漱。今天的作业终于可以先放一放。',[['去洗漱',()=>{s.washed=true;roomMarkers();say('洗漱','洗完脸，回到床边。宿舍里的说话声还没有停。',[['回到宿舍',()=>{}]],added)}],['再待一会儿',()=>{}]],added);return}if(!s.checked){say('宿管还没有查完寝','有人已经把小灯压低，有人把话说到一半。',[['等查寝结束',()=>{s.checked=true;roomMarkers();say('23:00 · 查寝后','有人挑灯，有人闲聊，有人边挑灯边闲聊。',[['听听大家说什么',dormTalk],['躺下，闭上眼睛',sleep]])}],['再走走',()=>{}]],added);return}say('躺下以后','好痛的梦，是刷题、失眠、焦虑。好甜的梦，是打球、偷吃、朋友和那些笑容。',[['慢慢闭上眼睛',sleep],['还不想睡',()=>{}]])}
-function enterPlace(p){enter([p[0],p[1],p[2]-1,p[3]-10,2,1,1,'place'])}
-function roomConfig(){const p=s.phase,n=s.building[1],obj=(x,y,label,fn)=>({x,y,label,fn});
-if(['library','court','pond'].includes(s.room)){const content={library:[[24,42,'书架','抽出一本书，里面夹着上一位读者忘记带走的纸条。'],[73,58,'靠窗座位','阳光落在空白页上。这里不催你交卷，也不问你写了多少。'],[51,30,'借阅台','借书卡放在桌边，翻页声从书架深处传来。']],court:[[25,48,'篮球架','篮网被风轻轻吹动。你记得投进第一颗球时，球落地的声音。'],[73,67,'场边长椅','把书包放下，拧开水瓶。此刻不必赶去下一节课。'],[51,32,'球场边线','沿着边线走一圈。那些一起打球的下午，好像还留在这里。']],pond:[[40,62,'湖边栏杆','湖面把天空分成很小的碎片。偶尔什么也不做，只站一会儿。'],[83,70,'树下长椅','晚风从书页之间穿过去。远处的铃声，在这里听着轻了一些。'],[49,37,'桥头','桥的另一端仍然是校园。今天可以慢一点走过去。']]};return [...content[s.room].map(([x,y,t,c])=>obj(x,y,t,()=>say(t,c,[['再待一会儿',()=>{}]],added))),obj(50,92,'返回校园',exitRoom)]}
-if(s.room==='dorm')return [obj(22,64,'床铺',bed),obj(49,30,'铁皮柜',()=>say('铁皮柜','带上昨夜拿回来开夜车的作业，再给柜子上锁。',[['锁好柜门',()=>{tone(310,.11,.12);toast('咔哒。钥匙放进了口袋。')}]])),obj(68,30,'洗漱',()=>{s.washed=true;roomMarkers();say('洗漱','在混沌中洗漱，又在看表时猛然清醒。',[['擦干脸',()=>{}]])}),obj(85,60,'舍友',dormTalk),obj(29,19,'窗户',()=>say('再看一眼','窗户、风扇、灯、阳台门。都关好了，不然又要出现在楼下的扣分榜。',[['记得检查',()=>{}]])),obj(50,92,p===5?'走出宿舍':'带上书包，出门',exitRoom)];
-if(s.room==='canteen'){let meal=s.visits.canteen===1?'早餐':s.visits.canteen===2?'午饭':'晚饭';return[obj(27,30,'一号窗口',()=>say(`${meal} · ${n}`,s.visits.canteen===1?(n.includes('第二')?'二饭一的竹节面，偶尔还有馄饨和蛋挞。':n.includes('第三')?'三饭三的鸡蛋汉堡和煎饺，是舍友心心念念的。':'一饭的油条配豆浆，再来个小糕点或者菜肉包。'):'你穿过人流，终于排到了窗口。托盘碰在一起，叮当作响。',[['接过'+meal,()=>{tone(440,.08,.05);toast('先好好吃饭。')}]],s.visits.canteen===1?source:added)),obj(50,30,'排队的人',()=>say('早吃，还是晚吃','有人下课就抢占先机，也有人留在教室里写一会儿作业，精打细算着吃饭和回宿舍的时间。',[['等一等',()=>{}]])),obj(70,30,'窗口热气',()=>say('饭点','雾气从窗口漫出来。你把托盘往前推了一点。',[['谢谢阿姨',()=>{}]],added)),obj(20,62,'空座位',()=>say('在这里坐下','你把包放在腿边，暂时不想下一节是什么课。',[['慢慢吃完',()=>toast('窗外的树叶动了一下。')]],added)),obj(79,62,'朋友的座位',()=>say('明天吃什么','吃着这一顿，已经开始商量下一顿。',[['点点头',()=>{}]],added)),obj(50,93,'收好餐盘，走出饭堂',exitRoom)]}
-return[obj(50,52,'课桌',()=>say(p===5?'晚修':'课桌前',p===5?'数学小测写错了一半。你翻了翻《花火》和《看天下》，又把视线挪回作业。':p===3?'下午第一节课。踩点的人堵在状元桥，所幸这次没有被主任拍下来。':'打包早餐的余香里，早读背着《梦游天姥吟留别》。接着是数学连堂，李白飞走了，你也飞走了。',[['低头看看桌面',()=>say('还差最后几题','数学小本还摊在手边。',[['再写两笔',()=>tone(260,.12,.03)]],source,sceneAsset('desk'))],['继续看看',()=>{}]])),obj(17,34,'饮水机',()=>say('换一杯水','到了教室，先洗个杯子、换个水，再继续写作业。',[['接满水',()=>tone(700,.3,.025)]])),obj(50,23,p===5?'20:20 · 大课间':'一体机',()=>say(p===5?'晚修大课间':'大课间',p===5?'电教员打开《今日说法》，再投入的同学也抬头看两眼。老师经过时，画面很快切成了《新闻联播》。':'串串班，找邻座闲聊，猜猜还没布置的作业，或者播起一体机里的网易云音乐。',[['看一会儿',()=>{}]])),obj(76,62,'课代表',()=>say(p===5?'交完，才算下晚修':'作业',p===5?'按照语数英和小三科的顺序排下来，把作业交到课代表手中。':'第五节课的最后五分钟，有人已开始清点作业，准备一响铃就走。',p===5?[['交好作业，下晚修',exitRoom],['再写一点点',()=>say('还差一点点','教室强制熄灯后，你借着外面的光再动两笔。',[['收拾书包',exitRoom]])]]:[['整理好作业',()=>{}]])),obj(30,67,'邻座',()=>say('课间','有一搭没一搭地聊着。今天谁出去吃了顿好的，也带回来分给大家。',[['并肩坐一会儿',()=>{}]])),obj(50,94,p===5?'收好书包，走出教学楼':'走出教学楼',exitRoom)]}
-function roomMarkers(){roomSpots=roomConfig();$('roomMarkers').replaceChildren();for(const p of roomSpots){let b=el('button','room-marker');b.style.left=p.x+'%';b.style.top=p.y+'%';b.textContent='·';b.title=p.label;b.setAttribute('aria-label',p.label);b.onclick=()=>{if(Math.hypot(s.rp.x-p.x,s.rp.y-p.y)>20){toast('先走近'+p.label+'，再互动。');return}tone(460,.08,.04);p.fn()};$('roomMarkers').append(b)}}
-function enter(b,initial=false){if(s.sleeping)return;keys.clear();tapTarget=null;route=[];s.room=kindFor(b)||(b[7]==='place'?b[0]:'dorm');s.building=b;s.visited.add(b[0]);s.cam.follow=true;if(!initial&&(s.room==='canteen'||s.room==='class')){let count=++s.visits[s.room];if(!(s.room==='canteen'&&count>=3))phase(entryPhase(s.room,count))}$('outdoor').hidden=true;$('indoor').hidden=false;sceneReady=false;$('sceneLoading').hidden=false;$('roomArt').src=sceneAsset(s.room);s.rp={x:50,y:initial?70:85};s.inBed=initial;$('bedView').hidden=!initial;$('location').textContent=b[1];roomMarkers();mapUpdate();if(!initial)toast(b[1])}
+function placeBuilding(p,portal=stadiumPortals[0]){
+ const {x,y}=p[0]==='football'?portal.campus:p[0]==='danxin'?danxinCampus:{x:p[2],y:p[3]};
+ return [p[0],p[1],x-1,y-10,2,1,1,'place'];
+}
+const stadiumPlace=placeSpots.find(p=>p[0]==='football');
+let laundryEntry=null;
+function enterLaundry(portal){
+ const {x,y}=portal.campus;
+ enter(placeBuilding(['wash','洗衣房',x,y]),false,portal);
+}
+const danxinPlace=placeSpots.find(p=>p[0]==='danxin');
+function nearbyStadiumPortal(position){
+ return stadiumPortals.find(({campus})=>Math.hypot(position.x-campus.x,position.y-campus.y)<11);
+}
+function enterPlace(p){enter(placeBuilding(p))}
+const {roomConfig}=createRoomInteractions({state:s,openAreas:OPEN_AREA_INTERACTIONS,addedSource:added,originalSource:source,sceneAsset,say,tone,toast,exitRoom,sleep,refreshMarkers:roomMarkers});
+const inStadium=()=>s.room==='football';
+const inLaundry=()=>s.room==='wash';
+const inDanxin=()=>s.room==='danxin';
+const inHall=()=>s.room==='ball';
+const walkScene=()=>inStadium()?stadium:inDanxin()?danxin:inHall()?hall:null;
+const projectedRoom=()=>s.room==='dorm'||s.room==='class'||s.room==='artroom'||inLaundry()||!!walkScene();
+const roomDistance=(a,b)=>s.room==='dorm'?dormDistance(a,b):s.room==='class'?classroomDistance(a,b):s.room==='artroom'?artroomDistance(a,b):inStadium()?stadiumDistance(a,b):inDanxin()?danxinDistance(a,b):inHall()?hallDistance(a,b):inLaundry()?laundryDistance(a,b):Math.hypot(a.x-b.x,a.y-b.y);
+const roomReach=()=>s.room==='dorm'?dormReach:s.room==='class'?classroomReach:s.room==='artroom'?artroomReach:inStadium()?stadiumReach:inDanxin()?danxinReach:inHall()?hallReach:inLaundry()?laundryReach:19;
+function roomMarkers(){
+ roomSpots=walkScene()?.markers(exitRoom)??(inLaundry()?laundryRoom.markers(exitRoom):roomConfig());
+ $('roomMarkers').replaceChildren();
+ for(const p of roomSpots){
+  const b=el('button','room-marker');
+  b.style.left=p.x+'%';b.style.top=p.y+'%';
+  b.textContent='·';b.title=p.label;b.setAttribute('aria-label',p.label);
+  b.onclick=()=>{
+   if(modal()||s.sleeping)return;
+   if(roomDistance(s.rp,p)>(projectedRoom()?roomReach():20)){
+    if(inDanxin())danxin.goTo(p);
+    else if(inHall())hall.walkTo(p);
+    else toast('先走近'+p.label+'，再互动。');
+    return;
+   }
+   tone(460,.08,.04);p.fn();
+  };
+  $('roomMarkers').append(b);
+ }
+}
+function requestBuildingEntry(b){
+ if(s.sleeping||s.room||modal())return;
+ if(kindFor(b)==='artroom'){
+  say('美术楼','画室在四楼。',[
+   ['前往四楼画室',()=>enter(b)],
+   ['留在校园',()=>{}]
+  ]);
+ }else enter(b);
+}
+function enter(b,initial=false,portal=null){
+ if(s.sleeping)return;
+ mapArrival=null;
+ keys.clear();tapTarget=near=null;route=[];$('walkTarget').hidden=true;
+ s.room=kindFor(b)||(b[7]==='place'?b[0]:'dorm');s.building=b;s.visited.add(b[0]);s.cam.follow=true;
+ if(!initial&&(s.room==='canteen'||s.room==='class')){
+  const count=++s.visits[s.room];events.emit('room:enter',{kind:s.room,count,building:b});
+ }
+ $('outdoor').hidden=true;$('indoor').hidden=false;sceneReady=false;$('sceneLoading').hidden=false;
+ $('room').classList.toggle('dorm-layout',s.room==='dorm');
+ $('room').classList.toggle('classroom-layout',s.room==='class');
+ $('room').classList.toggle('artroom-layout',s.room==='artroom');
+ $('room').classList.toggle('stadium-layout',inStadium());
+ $('room').classList.toggle('laundry-layout',inLaundry());
+ $('room').classList.toggle('danxin-layout',inDanxin());
+ $('room').classList.toggle('hall-layout',inHall());
+ $('hallOverview').hidden=!inHall();
+ $('danxinViews').hidden=!inDanxin();
+ $('stadiumOverview').hidden=!inStadium();
+ $('laundryOverview').hidden=!inLaundry();
+ laundryEntry=inLaundry()?(portal??laundryPortals[0]):null;
+ const point=laundryEntry?.entry??(s.room==='dorm'?(initial?dormPoints.spawn:dormPoints.entry):s.room==='class'?classroomPoints.entry:s.room==='artroom'?artroomPoints.entry:[50,initial?70:85]);
+ s.rp={x:point[0],y:point[1]};
+ if(inStadium()){
+  stadium.reset();
+  const portal=nearbyStadiumPortal(exitFor(b))??stadiumPortals[0];
+  s.rp=stadiumProject(portal.field);
+ }
+ if(inDanxin()){
+  danxin.reset();
+  s.rp=danxinProject(danxinEntry);
+  s.p.dir='back';
+ }
+ if(inHall())s.rp=hall.enter();
+ $('roomArt').src=sceneAsset(s.room);s.inBed=initial;$('bedView').hidden=!initial;
+ const title=s.room==='artroom'?artroomTitle:b[1];
+ $('roomArt').alt=title+'场景';
+ $('location').textContent=title;roomMarkers();mapUpdate();
+ if(!initial)toast(inStadium()?'田径场 · 看台前可参观，直道左端可计时。':inLaundry()?'洗衣房 · 可以先到登记台核对便签。':inDanxin()?'沿石阶进亭。靠近匾额、石凳或亭心，可按 E 互动。':inHall()?'小球馆 · 走到场边可以练发球。':title);
+}
 $('getUp').onclick=()=>{s.inBed=false;$('bedView').hidden=true;keys.clear();toast('带上作业，记得锁好铁皮柜。');$('game').focus()};
-function exitRoom(){keys.clear();if(s.room==='canteen'&&s.visits.canteen>=3)phase(4);let prev=s.room;s.room=null;$('outdoor').hidden=false;$('indoor').hidden=true;let b=s.building;s.p.x=b[2]+b[4]/2;s.p.y=b[3]+b[5]+9;s.p.dir='front';s.cam.x=s.p.x;s.cam.y=s.p.y;s.cam.follow=true;if(prev==='class'&&s.phase===5)toast('下晚修了。可以去吃宵夜，再慢慢回宿舍。');else if(prev==='dorm'&&s.phase===0)toast(mobileMode?'轻点前方道路，小人会自动走过去。下一站是饭堂。':'带好作业。先去吃一顿早饭吧。');$('game').focus()}
-function sleep(){if(s.sleeping)return;s.sleeping=true;keys.clear();$('sleepText').textContent='有人还在小声说话。你渐渐合上了眼睛。';$('eyelids').classList.add('closed');setTimeout(()=>$('sleepText').textContent='好痛的梦。也好甜的梦。',11000);setTimeout(()=>$('sleepText').textContent='因为到早上了。',25000);setTimeout(()=>{s.phase=0;s.visits={canteen:0,class:0};s.washed=false;s.checked=false;s.sleeping=false;$('phase').textContent=phases[0];$('phaseIcon').textContent='☀';$('dayTint').style.background=tones[0];enter(dorm,true);$('eyelids').classList.remove('closed');$('sleepText').textContent='';toast('05:50 · 你醒了。')},32200)}
-function wake(){if($('film').hidden&&s.started)return;$('video').pause();$('film').hidden=true;s.started=true;document.body.classList.add('playing');$('startScreen').hidden=true;$('eyelids').classList.add('closed');$('hud').hidden=false;$('hint').hidden=mobileMode;$('touchControls').hidden=!mobileMode;$('mobileGuide').hidden=!mobileMode;enter(dorm,true);$('dayTint').style.background=tones[0];loadWorld();setTimeout(()=>{$('eyelids').classList.remove('closed');toast('05:50 · 起床铃要 6:25 才响。')},700);$('game').focus()}
-$('startButton').onclick=async()=>{try{audioStart()}catch{}$('startScreen').hidden=true;$('film').hidden=false;document.body.classList.add('playing');$('eyelids').classList.remove('closed');setTimeout(loadWorld,80);try{await $('video').play()}catch{wake()}};
+function exitRoom(portal){
+ keys.clear();near=null;
+ const prev=s.room,b=s.building;
+ events.emit('room:exit',{kind:prev,count:s.visits[prev]||0,building:b});
+ if(prev==='football'){
+  stadium.reset();
+  $('stadiumOverview').hidden=true;
+ }
+ $('laundryOverview').hidden=true;
+ if(prev==='ball'){hall.reset();$('hallOverview').hidden=true}
+ if(prev==='danxin'){
+  danxin.reset();
+  $('danxinViews').hidden=true;
+ }
+ s.room=null;$('outdoor').hidden=false;$('indoor').hidden=true;
+ const arrival=prev==='wash'?(portal??laundryEntry??laundryPortals[0]).campus:prev==='football'&&portal?portal.campus:exitFor(b);
+ laundryEntry=null;
+ Object.assign(s.p,arrival,{dir:'front'});
+ Object.assign(s.cam,arrival,{follow:true});
+ if(prev==='class'&&s.phase===5)toast('下晚修了。可以去吃宵夜，再慢慢回宿舍。');
+ else if(prev==='dorm'&&s.phase===0)toast(mobileMode?'轻点前方道路，小人会自动走过去。下一站是饭堂。':'带好作业。先去吃一顿早饭吧。');
+ $('game').focus();
+}
+function sleep(){if(s.sleeping)return;s.sleeping=true;keys.clear();$('sleepText').textContent='有人还在小声说话。你渐渐合上了眼睛。';$('eyelids').classList.add('closed');setTimeout(()=>$('sleepText').textContent='好痛的梦。也好甜的梦。',11000);setTimeout(()=>$('sleepText').textContent='因为到早上了。',25000);setTimeout(()=>{resetDay(s);time.reset();enter(dorm,true);$('eyelids').classList.remove('closed');$('sleepText').textContent='';toast('05:50 · 你醒了。')},32200)}
+function wake(){if($('film').hidden&&s.started)return;$('video').pause();$('film').hidden=true;s.started=true;document.body.classList.add('playing');$('startScreen').hidden=true;$('eyelids').classList.add('closed');$('hud').hidden=false;$('hint').hidden=mobileMode;$('touchControls').hidden=!mobileMode;$('mobileGuide').hidden=!mobileMode;enter(dorm,true);$('dayTint').style.background=PHASE_TONES[0];loadWorld();setTimeout(()=>{$('eyelids').classList.remove('closed');toast('05:50 · 起床铃要 6:25 才响。')},700);$('game').focus()}
+$('startButton').onclick=async()=>{try{audio.start()}catch{}$('startScreen').hidden=true;$('film').hidden=false;document.body.classList.add('playing');$('eyelids').classList.remove('closed');setTimeout(loadWorld,80);try{await $('video').play()}catch{wake()}};
 $('video').onended=wake;$('video').onerror=()=>{if(!$('film').hidden)wake()};
 $('skipFilm').onclick=e=>{e.preventDefault();wake()};
 function modal(){return !sceneReady||s.inBed||document.querySelector('dialog[open]')}
 function interact(){if(s.started&&!s.sleeping&&!modal()&&near)near.fn()}
 $('action').onclick=interact;$('touchAction').onclick=interact;
-window.addEventListener('keydown',e=>{if(s.inBed&&s.started&&!s.sleeping&&e.key.toLowerCase()==='e'&&!document.querySelector('dialog[open]')){e.preventDefault();$('getUp').click();return}if(modal()||!s.started||s.sleeping)return;let k=e.key.toLowerCase();if(['w','a','s','d','arrowup','arrowdown','arrowleft','arrowright',' ','e','m'].includes(k))e.preventDefault();if(k==='e'&&!e.repeat)interact();else if(k==='m'&&!e.repeat)openMap();else if(k===' ')follow();else{keys.add(k)}});
-window.addEventListener('keyup',e=>keys.delete(e.key.toLowerCase()));window.addEventListener('blur',()=>keys.clear());document.addEventListener('visibilitychange',()=>{keys.clear();if(ac){if(document.hidden)ac.suspend();else if(s.started&&!s.muted)ac.resume().catch(()=>{})}});
-function nudge(key){let dx=key==='arrowright'?1:key==='arrowleft'?-1:0,dy=key==='arrowdown'?1:key==='arrowup'?-1:0;if(!s.started||s.sleeping||modal())return;s.p.dir=direction(dx,dy);tapTarget=null;route=[];if(s.room){let p=s.rp,v=.8;if(!indoorBlocked(p.x+dx*v,p.y))p.x+=dx*v;if(!indoorBlocked(p.x,p.y+dy*v))p.y+=dy*v}else{let p=s.p,v=1.1;moveAlong(p,dx,dy,v,blocked)}}
-document.querySelectorAll('[data-key]').forEach(b=>{
- const key=b.dataset.key.toLowerCase(),press=e=>{e.preventDefault();e.stopPropagation();tapTarget=null;keys.add(key);b.classList.add('pressed');if(e.pointerId!==undefined&&b.setPointerCapture)try{b.setPointerCapture(e.pointerId)}catch{}},release=e=>{e?.preventDefault();keys.delete(key);b.classList.remove('pressed')};
- b.addEventListener('pointerdown',press);b.addEventListener('pointerup',release);b.addEventListener('pointercancel',release);b.addEventListener('lostpointercapture',release);
- b.addEventListener('touchstart',press,{passive:false});b.addEventListener('touchend',release,{passive:false});b.addEventListener('touchcancel',release,{passive:false});
- b.onclick=e=>{e.preventDefault();nudge(key)};
+$('stadiumOverview').onclick=()=>{if(inStadium()&&!modal())stadium.showView('map')};
+$('laundryOverview').onclick=()=>{if(inLaundry()&&!modal())laundryRoom.showView()};
+$('danxinViews').onclick=()=>{if(inDanxin()&&!modal())danxin.showView()};
+$('hallOverview').onclick=()=>{if(inHall()&&!modal())hall.showView()};
+$('room').addEventListener('click',e=>{
+ if(!modal()&&!e.target.closest('button'))walkScene()?.click(e.clientX,e.clientY);
+});
+const indoorBlocked=(x,y)=>roomBlocked(s.room,x,y);
+function campusWalkScale(){
+ const view=dormViewSize(vw,vh),pixelsPerUnit=8*s.zoom;
+ return {x:view.width/(100*pixelsPerUnit),y:view.height/(100*pixelsPerUnit)};
+}
+function nudge(key){
+ const dx=key==='arrowright'?1:key==='arrowleft'?-1:0,dy=key==='arrowdown'?1:key==='arrowup'?-1:0;
+ if(!s.started||s.sleeping||modal())return;
+ s.p.dir=direction(dx,dy);tapTarget=null;route=[];
+ const walk=walkScene();
+ if(walk){
+  walk.move(dx,dy,.10);
+ }else if(s.room){
+  const p=s.rp,step=projectedRoom()?dormTouchStep:1.6;
+  if(!indoorBlocked(p.x+dx*step,p.y))p.x+=dx*step;
+  if(!indoorBlocked(p.x,p.y+dy*step))p.y+=dy*step;
+ }else{
+  const scale=campusWalkScale();
+  moveAlong(s.p,dx,dy,dormTouchStep*(dx?scale.x:scale.y),blocked);
+ }
+}
+input.bindTouch(document.querySelectorAll('[data-key]'),key=>{tapTarget=null;nudge(key)},key=>{
+ if(s.room==='class'||s.room==='artroom'||inLaundry()||walkScene())nudge(key);
 });
 $('touchAction').addEventListener('touchstart',e=>{e.preventDefault();e.stopPropagation();interact()},{passive:false});
 $('game').addEventListener('pointerdown',e=>{if(e.target.closest('button,dialog')||!s.started||s.room||s.sleeping||modal())return;drag={x:e.clientX,y:e.clientY,startX:e.clientX,startY:e.clientY,moved:false};if(!mobileMode)$('game').setPointerCapture(e.pointerId)});
@@ -77,26 +277,110 @@ $('game').addEventListener('pointermove',e=>{if(!drag)return;let dx=e.clientX-dr
 $('game').addEventListener('pointermove',e=>{if(drag&&Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)>12)drag.moved=true});
 $('game').addEventListener('pointerup',e=>{if(drag&&!drag.moved&&!s.room){let z=8*s.zoom,x=s.cam.x+(e.clientX-vw/2)/z,y=s.cam.y+(e.clientY-vh/2)/z;if(!blocked(x,y)){route=findPath(s.p,{x,y});if(!route.length){toast('暂时找不到可通行的路线，请点道路重试。');drag=null;return}tapTarget=route.shift();s.cam.follow=true;$('walkTarget').hidden=false;$('walkTarget').style.left=x+'px';$('walkTarget').style.top=y+'px'}else toast('那里走不过去，点一下道路试试。')}drag=null});$('game').addEventListener('pointercancel',()=>drag=null);
 $('game').addEventListener('wheel',e=>{if(!s.started||s.room||modal())return;e.preventDefault();s.zoom=Math.max(.4,Math.min(1.6,s.zoom*(e.deltaY>0?.92:1.08)))},{passive:false});
-// Keep collision steps small even when rendering takes longer than a frame.
-function moveAlong(p,dx,dy,distance,isBlocked){const steps=Math.max(1,Math.ceil(distance/.75)),v=distance/steps;for(let i=0;i<steps;i++){if(!isBlocked(p.x+dx*v,p.y))p.x+=dx*v;if(!isBlocked(p.x,p.y+dy*v))p.y+=dy*v}}
-function indoorBlocked(x,y){if(x<12||x>88||y<38||y>93)return true;if(s.room==='pond')return y<61&&(x<37||x>61);if(s.room==='court')return false;if(s.room==='library')return (x<33||x>75)&&y>54&&y<83||x>64&&y<48;if(s.room==='dorm')return x<34&&y<83||x>76&&y<85;if(s.room==='canteen')return (x<29||x>72)&&y>45&&y<84;return [29,43,57,72].some(cx=>Math.abs(x-cx)<5)&&[53,65,81].some(cy=>Math.abs(y-cy)<5)}
 
 const canvas=$('atmosphere'),ctx=canvas.getContext('2d');let vw=innerWidth,vh=innerHeight;
 function resize(){vw=$('game').clientWidth;vh=$('game').clientHeight;let d=Math.min(devicePixelRatio||1,2);canvas.width=vw*d;canvas.height=vh*d;ctx.setTransform(d,0,0,d,0,0)}resize();window.addEventListener('resize',resize);
-function frame(now){const frameStart=performance.now();requestAnimationFrame(frame);let dt=Math.min(.2,Math.max(0,(now-last)/1000));last=now;if(document.hidden)return;tick+=dt;let playing=s.started&&!s.sleeping&&!modal(),dx=0,dy=0,auto=false;if(playing){dx=(keys.has('d')||keys.has('arrowright')?1:0)-(keys.has('a')||keys.has('arrowleft')?1:0);dy=(keys.has('s')||keys.has('arrowdown')?1:0)-(keys.has('w')||keys.has('arrowup')?1:0);if(dx||dy){tapTarget=null;route=[]}if(!s.room&&!dx&&!dy&&tapTarget){let d=Math.hypot(tapTarget.x-s.p.x,tapTarget.y-s.p.y);if(d<.05){s.p.x=tapTarget.x;s.p.y=tapTarget.y;tapTarget=route.shift()||null;$('walkTarget').hidden=true}else{dx=(tapTarget.x-s.p.x)/d;dy=(tapTarget.y-s.p.y)/d;auto=true}}}let moving=!!(dx||dy);if(moving){let len=Math.hypot(dx,dy);dx/=len;dy/=len;s.p.dir=direction(dx,dy);const before=s.room?{...s.rp}:{...s.p};if(s.room){let p=s.rp;moveAlong(p,dx,dy,dt*24,indoorBlocked)}else{let p=s.p,v=Math.min(dt*48,auto&&tapTarget?Math.hypot(tapTarget.x-s.p.x,tapTarget.y-s.p.y):Infinity),ox=p.x,oy=p.y;moveAlong(p,dx,dy,v,blocked);if(auto&&Math.hypot(p.x-ox,p.y-oy)<.02){tapTarget=null;$('walkTarget').hidden=true;toast('前面被挡住了，点道路的另一段继续走。')}if(auto&&tapTarget&&Math.hypot(tapTarget.x-p.x,tapTarget.y-p.y)<.05){p.x=tapTarget.x;p.y=tapTarget.y;tapTarget=route.shift()||null;$('walkTarget').hidden=true}}const after=s.room?s.rp:s.p;walkDistance+=Math.hypot(after.x-before.x,after.y-before.y);walkFrame=Math.floor(walkDistance/(s.room?1.8:3))%8;if(now-stepTime>380){tone(100+Math.random()*30,.06,.045);stepTime=now}}
- if(!moving)walkFrame=0;
+function moveCampus(dx,dy,dt,remaining){
+ const p=s.p,{x:ox,y:oy}=p,scale=campusWalkScale();
+ let distance;
+ if(remaining===null){
+  dx*=scale.x;dy*=scale.y;
+  const length=Math.hypot(dx,dy);
+  distance=dt*dormWalkSpeed*length;
+  dx/=length;dy/=length;
+ }else{
+  // Keep the route heading while converting its travel to dorm-view units.
+  distance=Math.min(remaining,dt*dormWalkSpeed/Math.hypot(dx/scale.x,dy/scale.y));
+ }
+ moveAlong(p,dx,dy,distance,blocked);
+ if(remaining!==null){
+  if(distance>=.02&&Math.hypot(p.x-ox,p.y-oy)<.02){
+   tapTarget=null;$('walkTarget').hidden=true;
+   toast('前面被挡住了，点道路的另一段继续走。');
+  }else if(Math.hypot(tapTarget.x-p.x,tapTarget.y-p.y)<.05){
+   p.x=tapTarget.x;p.y=tapTarget.y;
+   tapTarget=route.shift()||null;$('walkTarget').hidden=true;
+  }
+ }
+ return Math.hypot((p.x-ox)/scale.x,(p.y-oy)/scale.y);
+}
+
+function updateMovement(dt,now,playing){
+ if(!playing){walkFrame=0;return}
+ let {dx,dy}=input.vector(),remaining=null;
+ const walk=walkScene();
+ if(walk){
+  const magnitude=Math.hypot(dx,dy)||1;
+  return animateSteps(walk.move(dx/magnitude,dy/magnitude,dt),now,inDanxin() ? .19 : inHall() ? .36 : .62);
+ }
+ if(dx||dy){
+  tapTarget=null;route=[];
+ }else if(!s.room&&tapTarget){
+  dx=tapTarget.x-s.p.x;dy=tapTarget.y-s.p.y;
+  remaining=Math.hypot(dx,dy);
+  if(remaining<.05){
+   s.p.x=tapTarget.x;s.p.y=tapTarget.y;
+   tapTarget=route.shift()||null;$('walkTarget').hidden=true;
+   walkFrame=0;
+   return;
+  }
+ }
+ const length=Math.hypot(dx,dy);
+ if(!length){walkFrame=0;return}
+ dx/=length;dy/=length;
+ s.p.dir=direction(dx,dy);
+ if(s.room){
+  const p=s.rp,{x,y}=p;
+  moveAlong(p,dx,dy,dt*(projectedRoom()?dormWalkSpeed:48),indoorBlocked);
+  walkDistance+=Math.hypot(p.x-x,p.y-y);
+ }else{
+  walkDistance+=moveCampus(dx,dy,dt,remaining);
+ }
+ walkFrame=Math.floor(walkDistance/1.8)%8;
+ if(now-stepTime>380){tone(100+Math.random()*30,.06,.045);stepTime=now}
+}
+
+function animateSteps(travel,now,stride){
+ if(travel<.001){walkFrame=0;return}
+ walkDistance+=travel;
+ walkFrame=Math.floor(walkDistance/stride)%8;
+ if(now-stepTime>380){tone(100+Math.random()*30,.06,.045);stepTime=now}
+}
+
+function frame(now){const frameStart=performance.now();requestAnimationFrame(frame);let dt=Math.min(.2,Math.max(0,(now-last)/1000));last=now;if(document.hidden)return;tick+=dt;const playing=s.started&&!s.sleeping&&!modal();
+ updateMovement(dt,now,playing);
  if(lastLight!==s.phase)syncWorldLight();
  if(s.cam.follow){let a=1-Math.exp(-dt*9);s.cam.x+=(s.p.x-s.cam.x)*a;s.cam.y+=(s.p.y-s.cam.y)*a}
- if(!s.room){let z=8*s.zoom;$('camera').style.transform=`translate(${vw/2-s.cam.x*z}px,${vh/2-s.cam.y*z}px) scale(${z})`;$('player').style.left=s.p.x+'px';$('player').style.top=s.p.y+'px';actor($('player'),s.p.dir,moving)}else{$('roomPlayer').style.left=s.rp.x+'%';$('roomPlayer').style.top=s.rp.y+'%';actor($('roomPlayer'),s.p.dir,moving);drawRoomForeground($('roomForeground'),$('roomArt'),s.room,s.rp)}
+ if(!s.room){let z=8*s.zoom;$('camera').style.transform=`translate(${vw/2-s.cam.x*z}px,${vh/2-s.cam.y*z}px) scale(${z})`;$('player').style.left=s.p.x+'px';$('player').style.top=s.p.y+'px';actor($('player'),s.p.dir)}else{if(sceneReady)walkScene()?.follow?.(vw,vh,dt);$('roomPlayer').style.left=s.rp.x+'%';$('roomPlayer').style.top=s.rp.y+'%';actor($('roomPlayer'),s.p.dir);drawRoomForeground($('roomForeground'),$('roomArt'),s.room,s.rp)}
  $('cameraHint').hidden=s.cam.follow||!!s.room||!s.started;
- near=null;if(playing){if(s.room){let p=s.rp,v=roomSpots.map(v=>({...v,d:Math.hypot(p.x-v.x,p.y-v.y)})).sort((a,b)=>a.d-b.d)[0];if(v&&v.d<19)near=v}else{let p=s.p,v=buildings.filter(kindFor).map(b=>({b,d:Math.hypot(p.x-b[2]-b[4]/2,p.y-b[3]-b[5]-4)})).sort((a,b)=>a.d-b.d)[0];if(v&&v.d<13)near={label:'进入'+v.b[1],fn:()=>enter(v.b)};else{let v=placeSpots.find(v=>Math.hypot(p.x-v[2],p.y-v[3])<9);if(v)near={label:v[1],fn:()=>spot(v)}}let n=buildings.map(b=>({b,d:Math.hypot(p.x-b[2]-b[4]/2,p.y-b[3]-b[5]/2)})).sort((a,b)=>a.d-b.d)[0];$('location').textContent=n?.d<80?n.b[1]+'附近':'校园里'}}
+ near=null;
+ if(playing){
+  if(s.room){
+   const closest=roomSpots.map(p=>({...p,d:roomDistance(s.rp,p)})).sort((a,b)=>a.d-b.d)[0];
+   if(closest&&closest.d<roomReach())near=closest;
+  }else{
+   const p=s.p,portal=nearbyStadiumPortal(p),laundryPortal=nearbyLaundryPortal(p);
+   const entrance=buildings.filter(kindFor).map(b=>({b,d:Math.hypot(p.x-entranceFor(b).x,p.y-entranceFor(b).y)})).sort((a,b)=>a.d-b.d)[0];
+   if(laundryPortal)near={label:'进入洗衣房',fn:()=>enterLaundry(laundryPortal)};
+   else if(portal)near={label:'进入田径场',fn:()=>enter(placeBuilding(stadiumPlace,portal))};
+   else if(entrance&&entrance.d<13)near={label:'进入'+entrance.b[1],fn:()=>requestBuildingEntry(entrance.b)};
+   else if(Math.hypot(p.x-danxinCampus.x,p.y-danxinCampus.y)<9)near={label:'进入丹心亭',fn:()=>enterPlace(danxinPlace)};
+   else{
+    const landmark=outdoorLandmarks.find(v=>v[0]!=='danxin'&&Math.hypot(p.x-v[2],p.y-v[3])<9);
+    if(landmark)near={label:landmark[1],fn:()=>spot(landmark)};
+   }
+   const nearby=buildings.map(b=>({b,d:Math.hypot(p.x-b[2]-b[4]/2,p.y-b[3]-b[5]/2)})).sort((a,b)=>a.d-b.d)[0];
+   if(mapArrival&&Math.hypot(p.x-mapArrival.x,p.y-mapArrival.y)>=9)mapArrival=null;
+   $('location').textContent=mapArrival?.name??(laundryPortal?'洗衣房入口':portal?'田径场入口':nearby?.d<80?nearby.b[1]+'附近':'校园里');
+  }
+ }
  $('action').hidden=!near;if(near)$('action').querySelector('span').textContent=near.label;
- if(s.started)for(const id of ['minimap','bigMap'])$(id).querySelector('.map-player')?.setAttribute('transform',`translate(${s.p.x} ${s.p.y}) rotate(${180+directions.indexOf(s.p.dir)*45})`);
- if(mobileMode&&s.started){let desired=s.phase===5?'dorm':s.phase===0&&s.visits.canteen>0?'class':s.phase===1||s.phase===3?'canteen':s.phase===2||s.phase===4?'class':'canteen',candidates=buildings.filter(b=>desired==='dorm'?b[0]==='dorm':kindFor(b)===desired),g=candidates.map(b=>({b,d:Math.hypot(s.p.x-b[2]-b[4]/2,s.p.y-b[3]-b[5])})).sort((a,b)=>a.d-b.d)[0];$('mobileGuide').hidden=!!s.room||s.inBed;if(g&&!s.room){let a=Math.atan2(g.b[3]+g.b[5]-s.p.y,g.b[2]+g.b[4]/2-s.p.x),arrows=['→','↘','↓','↙','←','↖','↑','↗'];$('guideArrow').textContent=arrows[(Math.round(a/(Math.PI/4))+8)%8];$('guideText').textContent=desired==='canteen'?'去饭堂':desired==='class'?'去教学楼':'回宿舍';$('guideDistance').textContent=Math.round(g.d)+' 步'}}
+ if(s.started)mapUI.updatePlayers();
+ if(mobileMode&&s.started){let desired=s.phase===5?'dorm':s.phase===0&&s.visits.canteen>0?'class':s.phase===1||s.phase===3?'canteen':s.phase===2||s.phase===4?'class':'canteen',candidates=buildings.filter(b=>desired==='dorm'?b[0]==='dorm':kindFor(b)===desired),g=candidates.map(b=>({b,d:Math.hypot(s.p.x-exitFor(b).x,s.p.y-exitFor(b).y)})).sort((a,b)=>a.d-b.d)[0];$('mobileGuide').hidden=!!s.room||s.inBed;if(g&&!s.room){let a=Math.atan2(exitFor(g.b).y-s.p.y,exitFor(g.b).x-s.p.x),arrows=['→','↘','↓','↙','←','↖','↑','↗'];$('guideArrow').textContent=arrows[(Math.round(a/(Math.PI/4))+8)%8];$('guideText').textContent=desired==='canteen'?'去饭堂':desired==='class'?'去教学楼':'回宿舍';$('guideDistance').textContent=Math.round(g.d)+' 步'}}
  ctx.clearRect(0,0,vw,vh);if(s.started&&!s.room)drawWorld(ctx,s,vw,vh,walkFrame,tapTarget);if(s.started&&!s.room&&!s.sleeping){for(let i=0;i<24;i++){let x=((i*.317%1)*vw+tick*(4+Math.sin(i)*2))%vw,y=((i*.173%1)*vh+Math.sin(tick*.2+i)*23+tick*2)%vh;ctx.fillStyle=s.phase>=4?'#efd5a877':'#e0e6c755';ctx.fillRect(x,y,2,1)}if(Math.floor(tick)%24===0&&now-stepTime>1200&&!s.muted){tone(s.phase===5?1500:1900,.12,.02);stepTime=now}}
  recordFrame(now,performance.now()-frameStart);
 }
 requestAnimationFrame(frame);
-let worldPromise;
-function loadWorld(){if(worldPromise)return worldPromise;return worldPromise=loadArt((done,total)=>{const p=Math.round(done/total*100);$('loadProgress').value=p;$('loadingText').textContent='正在准备校园 · '+p+'%'}).then(()=>{prepareNavigation();$('startButton').disabled=false;$('loadingText').textContent='准备好了 · WASD 行走 · 点击道路自动寻路';return true}).catch(error=>{console.error(error);worldPromise=null;$('loadingText').textContent='有素材未载入，点击重试。';$('retryLoad').hidden=false;return false})}
+const resources=createResourceSystem({loadArt,prepareNavigation,ui});
+const loadWorld=resources.load;
 $('startButton').disabled=true;$('retryLoad').onclick=()=>{$('retryLoad').hidden=true;loadWorld()};loadWorld();
